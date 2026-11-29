@@ -1,4 +1,4 @@
-use super::{create_folder_if_not_exists, debug, download_file, http_get, info, print_startup_text, ui};
+use super::{create_folder_if_not_exists, debug, download_file, get_sha1_hash_of_file, http_get, info, print_startup_text, ui};
 use colored::*;
 use reqwest::Client;
 use std::os::unix::process::CommandExt;
@@ -8,12 +8,18 @@ use std::process::{Command, Stdio};
 const BASE_URL: &str = "www.subter.org";
 const SETUP_URL: &str = "setup.subter.org";
 const URL_SCHEME: &str = "subter-player";
+const LAUNCHER_ZIP: &str = "SubterMacLauncher.zip";
+const LAUNCHER_APP: &str = "Subter Launcher.app";
+const LAUNCHER_EXECUTABLE: &str = "SubterLauncher";
 
 pub async fn main(args: Vec<String>) {
     if args.get(1).map(String::as_str) == Some("--console") {
         run(args.get(2).cloned().unwrap_or_default()).await;
     } else if let Some(url) = args.get(1).filter(|a| a.starts_with(URL_SCHEME)) {
-        app::run(Some(url.clone()));
+        app::run(Some(Job::Play(url.clone())));
+    } else if args.get(1).map(String::as_str) == Some("--studio") {
+        let year = args.get(2).and_then(|year| STUDIO_YEARS.iter().copied().find(|y| y == year));
+        app::run(year.map(Job::Studio));
     } else {
         app::run(None);
     }
@@ -51,7 +57,7 @@ mod app {
 
     #[derive(Default)]
     struct Ivars {
-        url: RefCell<Option<String>>,
+        job: RefCell<Option<super::Job>>,
         views: OnceCell<Views>,
         state: RefCell<Option<ui::State>>,
     }
@@ -78,8 +84,8 @@ mod app {
 
             #[unsafe(method(applicationDidFinishLaunching:))]
             fn did_finish_launching(&self, _notification: &NSNotification) {
-                if let Some(url) = self.ivars().url.take() {
-                    self.start(url);
+                if let Some(job) = self.ivars().job.take() {
+                    self.begin(job);
                     return;
                 }
                 unsafe {
@@ -263,11 +269,11 @@ mod app {
         NSRect::new(NSPoint::new(x, HEIGHT - top - height), NSSize::new(width, height))
     }
 
-    pub fn run(url: Option<String>) {
+    pub fn run(job: Option<super::Job>) {
         let mtm = MainThreadMarker::new().expect("must run on the main thread");
         let app = NSApplication::sharedApplication(mtm);
         app.setActivationPolicy(NSApplicationActivationPolicy::Prohibited);
-        let delegate = Delegate::alloc(mtm).set_ivars(Ivars { url: RefCell::new(url), ..Default::default() });
+        let delegate = Delegate::alloc(mtm).set_ivars(Ivars { job: RefCell::new(job), ..Default::default() });
         let delegate: Retained<Delegate> = unsafe { msg_send![super(delegate), init] };
         app.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
         app.run();
@@ -369,6 +375,7 @@ async fn run_studio(year: &'static str) {
     let downloads_directory = installation_directory.join("Downloads");
     create_folder_if_not_exists(&current_version_directory).await;
     create_folder_if_not_exists(&downloads_directory).await;
+    update_launcher_if_needed(&http_client, &latest_client_version, &current_version_directory, &downloads_directory, &["--args", "--studio", year]).await;
 
     let studio_directory = current_version_directory.join(folder);
     install_client_if_needed(&http_client, &latest_client_version, zip_name, &studio_directory, &downloads_directory, true).await;
@@ -390,6 +397,78 @@ async fn run_studio(year: &'static str) {
     }
     std::thread::sleep(std::time::Duration::from_secs(3));
     std::process::exit(0);
+}
+
+fn running_app_bundle() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let macos_directory = exe.parent()?;
+    let contents_directory = macos_directory.parent()?;
+    let app = contents_directory.parent()?;
+    let is_bundle = macos_directory.file_name()? == "MacOS"
+        && contents_directory.file_name()? == "Contents"
+        && app.extension()? == "app";
+    if is_bundle { Some(app.to_path_buf()) } else { None }
+}
+
+async fn update_launcher_if_needed(http_client: &Client, version: &str, current_version_directory: &Path, downloads_directory: &Path, relaunch_args: &[&str]) {
+    let Some(installed_app) = running_app_bundle() else {
+        debug("Not running from an app bundle, skipping the launcher update");
+        return;
+    };
+
+    let launcher_directory = current_version_directory.join("Launcher");
+    install_client_if_needed(http_client, version, LAUNCHER_ZIP, &launcher_directory, downloads_directory, false).await;
+    let latest_app = launcher_directory.join(LAUNCHER_APP);
+    let latest_executable = latest_app.join("Contents/MacOS").join(LAUNCHER_EXECUTABLE);
+    if !latest_executable.exists() {
+        debug("No launcher update available for this version");
+        return;
+    }
+
+    let current_executable = std::env::current_exe().unwrap();
+    if get_sha1_hash_of_file(&latest_executable).await == get_sha1_hash_of_file(&current_executable).await {
+        debug("The launcher is up to date");
+        return;
+    }
+
+    info("Updating the launcher");
+    ui::status("Updating Subter...");
+    let attempt_marker = launcher_directory.join(".replace-attempted");
+    let mut app_to_open = latest_app.clone();
+    if !attempt_marker.exists() {
+        let _ = std::fs::write(&attempt_marker, version);
+        if replace_app(&latest_app, &installed_app) {
+            info(&format!("Updated {}", installed_app.display()));
+            app_to_open = installed_app;
+        } else {
+            info(&format!("Could not replace {}, starting the updated launcher from {}", installed_app.display(), latest_app.display()));
+        }
+    }
+
+    let mut command = Command::new("open");
+    command.arg("-n").arg("-a").arg(&app_to_open).args(relaunch_args);
+    match command.status() {
+        Ok(status) if status.success() => std::process::exit(0),
+        Ok(status) => info(&format!("Failed to start the updated launcher ({}), continuing with this one", status)),
+        Err(e) => info(&format!("Failed to start the updated launcher ({}), continuing with this one", e)),
+    }
+}
+
+fn replace_app(new_app: &Path, installed_app: &Path) -> bool {
+    let backup = installed_app.with_extension("app.old");
+    let _ = std::fs::remove_dir_all(&backup);
+    if std::fs::rename(installed_app, &backup).is_err() {
+        return false;
+    }
+    let copied = Command::new("ditto").arg(new_app).arg(installed_app).status().map(|s| s.success()).unwrap_or(false);
+    if copied {
+        let _ = std::fs::remove_dir_all(&backup);
+        true
+    } else {
+        let _ = std::fs::remove_dir_all(installed_app);
+        let _ = std::fs::rename(&backup, installed_app);
+        false
+    }
 }
 
 fn studio_for_year(year: &str) -> Option<(&'static str, &'static str)> {
@@ -414,13 +493,6 @@ async fn run(url: String) {
     if launch.launch_mode != "play" {
         ui::fail("Unknown launch mode, exiting.");
     }
-    let client = match client_for_year(&launch.client_year) {
-        Some(client) => client,
-        None => ui::fail(&format!(
-            "{} games are not available on Mac yet. Supported years: 2016, 2018, 2021.",
-            if launch.client_year.is_empty() { "This year's" } else { &launch.client_year }
-        )),
-    };
 
     let http_client: Client = reqwest::Client::builder().no_gzip().build().unwrap();
     let latest_client_version = fetch_latest_client_version(&http_client).await;
@@ -431,6 +503,15 @@ async fn run(url: String) {
     let downloads_directory = installation_directory.join("Downloads");
     create_folder_if_not_exists(&current_version_directory).await;
     create_folder_if_not_exists(&downloads_directory).await;
+    update_launcher_if_needed(&http_client, &latest_client_version, &current_version_directory, &downloads_directory, &[url.as_str()]).await;
+
+    let client = match client_for_year(&launch.client_year) {
+        Some(client) => client,
+        None => ui::fail(&format!(
+            "{} games are not available on Mac yet. Supported years: 2016, 2018, 2021.",
+            if launch.client_year.is_empty() { "This year's" } else { &launch.client_year }
+        )),
+    };
 
     let (zip_name, folder) = match &client {
         MacClient::Native { zip_name, folder } => (*zip_name, *folder),
@@ -493,7 +574,13 @@ async fn install_client_if_needed(http_client: &Client, version: &str, zip_name:
         std::fs::remove_dir_all(client_directory).unwrap();
     }
     info(&format!("Downloading {}, this may take a while.", zip_name));
-    ui::status(if zip_name.contains("studio") { "Downloading Subter Studio..." } else { "Downloading Subter..." });
+    ui::status(if zip_name == LAUNCHER_ZIP {
+        "Updating Subter..."
+    } else if zip_name.contains("studio") {
+        "Downloading Subter Studio..."
+    } else {
+        "Downloading Subter..."
+    });
     ui::progress(0.0);
     download_file(http_client, &zip_url, &zip_path.to_path_buf()).await;
 
