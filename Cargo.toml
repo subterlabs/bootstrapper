@@ -26,7 +26,7 @@ windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Graphic
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", features = ["NSArray", "NSNotification", "NSObject", "NSString", "NSTimer", "NSURL", "NSData", "NSGeometry"] }
-objc2-app-kit = { version = "0.3", features = ["NSApplication", "NSAppearance", "NSButton", "NSColor", "NSControl", "NSFont", "NSGraphics", "NSImage", "NSImageView", "NSProgressIndicator", "NSResponder", "NSRunningApplication", "NSText", "NSTextField", "NSView", "NSWindow"] }
+objc2-app-kit = { version = "0.3", features = ["NSAlert", "NSApplication", "NSAppearance", "NSButton", "NSColor", "NSControl", "NSFont", "NSGraphics", "NSImage", "NSImageView", "NSProgressIndicator", "NSResponder", "NSRunningApplication", "NSText", "NSTextField", "NSView", "NSWindow"] }
 libc = "0.2"
 
 [build-dependencies]

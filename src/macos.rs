@@ -27,7 +27,7 @@ mod app {
     use objc2::runtime::{AnyObject, ProtocolObject};
     use objc2::{define_class, msg_send, sel, AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly};
     use objc2_app_kit::{
-        NSAppearance, NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSApplication, NSApplicationActivationPolicy,
+        NSAlert, NSAlertFirstButtonReturn, NSAppearance, NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSApplication, NSApplicationActivationPolicy,
         NSApplicationDelegate, NSBackingStoreType, NSButton, NSColor, NSFont, NSImage, NSImageScaling, NSImageView,
         NSProgressIndicator, NSProgressIndicatorStyle, NSTextAlignment, NSTextField, NSWindow, NSWindowDelegate, NSWindowStyleMask,
     };
@@ -104,8 +104,7 @@ mod app {
             #[unsafe(method(launchedWithoutURL))]
             fn launched_without_url(&self) {
                 if self.ivars().views.get().is_none() {
-                    super::open_games_page();
-                    std::process::exit(0);
+                    self.choose_from_menu();
                 }
             }
 
@@ -124,6 +123,10 @@ mod app {
     impl Delegate {
         // Shows the window and starts installing/launching, once per process
         fn start(&self, url: String) {
+            self.begin(super::Job::Play(url));
+        }
+
+        fn begin(&self, job: super::Job) {
             if self.ivars().views.get().is_some() {
                 return;
             }
@@ -135,7 +138,38 @@ mod app {
             unsafe {
                 NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(0.03, self, sel!(tick:), None, true);
             }
-            std::thread::spawn(move || super::super::tokio_runtime().block_on(super::run(url)));
+            std::thread::spawn(move || super::super::tokio_runtime().block_on(super::run_job(job)));
+        }
+
+        fn choose_from_menu(&self) {
+            let mtm = self.mtm();
+            let app = NSApplication::sharedApplication(mtm);
+            app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+            unsafe {
+                let _: () = msg_send![&*app, activateIgnoringOtherApps: true];
+            }
+
+            let alert = NSAlert::new(mtm);
+            alert.setMessageText(&NSString::from_str("Subter"));
+            alert.setInformativeText(&NSString::from_str("Which Studio do you want to open?"));
+            for year in super::STUDIO_YEARS {
+                alert.addButtonWithTitle(&NSString::from_str(&format!("Studio {}", year)));
+            }
+            alert.addButtonWithTitle(&NSString::from_str("Open Website"));
+            alert.addButtonWithTitle(&NSString::from_str("Cancel"));
+
+            let choice = alert.runModal() - NSAlertFirstButtonReturn;
+            if choice >= 0 {
+                let choice = choice as usize;
+                if let Some(year) = super::STUDIO_YEARS.get(choice) {
+                    self.begin(super::Job::Studio(year));
+                    return;
+                }
+                if choice == super::STUDIO_YEARS.len() {
+                    super::open_games_page();
+                }
+            }
+            std::process::exit(0);
         }
 
         fn build_window(&self, mtm: MainThreadMarker) -> Views {
@@ -293,6 +327,71 @@ fn client_for_year(year: &str) -> Option<MacClient> {
     }
 }
 
+const STUDIO_YEARS: [&str; 3] = ["2021", "2018", "2016"];
+
+enum Job {
+    Play(String),
+    Studio(&'static str),
+}
+
+async fn run_job(job: Job) {
+    match job {
+        Job::Play(url) => run(url).await,
+        Job::Studio(year) => run_studio(year).await,
+    }
+}
+
+async fn fetch_latest_client_version(http_client: &Client) -> String {
+    let latest_client_version = match http_get(http_client, &format!("https://{}/version", SETUP_URL)).await {
+        Ok(version) => version.trim().to_string(),
+        Err(e) => ui::fail(&format!(
+            "Failed to fetch the latest client version: [{}], are you connected to the internet?",
+            e.to_string().bright_red()
+        )),
+    };
+    info(&format!("Latest Client Version: {}", latest_client_version.cyan().underline()));
+    latest_client_version
+}
+
+async fn run_studio(year: &'static str) {
+    print_startup_text(BASE_URL);
+    let (zip_name, folder) = match studio_for_year(year) {
+        Some(studio) => studio,
+        None => ui::fail(&format!("Studio {} is not available on Mac.", year)),
+    };
+
+    let http_client: Client = reqwest::Client::builder().no_gzip().build().unwrap();
+    let latest_client_version = fetch_latest_client_version(&http_client).await;
+
+    let installation_directory = get_installation_directory();
+    let versions_directory = installation_directory.join("Versions");
+    let current_version_directory = versions_directory.join(&latest_client_version);
+    let downloads_directory = installation_directory.join("Downloads");
+    create_folder_if_not_exists(&current_version_directory).await;
+    create_folder_if_not_exists(&downloads_directory).await;
+
+    let studio_directory = current_version_directory.join(folder);
+    install_client_if_needed(&http_client, &latest_client_version, zip_name, &studio_directory, &downloads_directory, true).await;
+    remove_old_versions(&versions_directory, &current_version_directory);
+
+    let studio_app = studio_directory.join("RobloxStudio.app");
+    if !studio_app.exists() {
+        let _ = std::fs::remove_file(studio_directory.join(".installed"));
+        ui::fail(&format!("Studio {} is missing RobloxStudio.app, it will be downloaded again next time.", year));
+    }
+
+    info(&format!("Launching Studio {}", year));
+    ui::status("Starting Subter Studio...");
+    ui::progress(1.0);
+    match Command::new("open").arg(&studio_app).status() {
+        Ok(status) if status.success() => {}
+        Ok(status) => ui::fail(&format!("Failed to start Studio {} ({}).", year, status)),
+        Err(e) => ui::fail(&format!("Failed to start Studio {}: {}", year, e)),
+    }
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    std::process::exit(0);
+}
+
 fn studio_for_year(year: &str) -> Option<(&'static str, &'static str)> {
     match year {
         "2021" => Some(("2021macstudio.zip", "Studio2021")),
@@ -324,14 +423,7 @@ async fn run(url: String) {
     };
 
     let http_client: Client = reqwest::Client::builder().no_gzip().build().unwrap();
-    let latest_client_version = match http_get(&http_client, &format!("https://{}/version", SETUP_URL)).await {
-        Ok(version) => version.trim().to_string(),
-        Err(e) => ui::fail(&format!(
-            "Failed to fetch the latest client version: [{}], are you connected to the internet?",
-            e.to_string().bright_red()
-        )),
-    };
-    info(&format!("Latest Client Version: {}", latest_client_version.cyan().underline()));
+    let latest_client_version = fetch_latest_client_version(&http_client).await;
 
     let installation_directory = get_installation_directory();
     let versions_directory = installation_directory.join("Versions");
@@ -393,7 +485,7 @@ async fn install_client_if_needed(http_client: &Client, version: &str, zip_name:
             info(&format!("Could not check {} ({}), skipping", zip_name, e));
             return;
         }
-        Ok(response) => ui::fail(&format!("The Mac client is not available on the setup server ({} returned {}).", zip_url, response.status())),
+        Ok(response) => ui::fail(&format!("{} is not available on the setup server ({} returned {}).", zip_name, zip_url, response.status())),
         Err(e) => ui::fail(&format!("Failed to reach the setup server: {}", e)),
     }
 
@@ -401,7 +493,7 @@ async fn install_client_if_needed(http_client: &Client, version: &str, zip_name:
         std::fs::remove_dir_all(client_directory).unwrap();
     }
     info(&format!("Downloading {}, this may take a while.", zip_name));
-    ui::status(if required { "Downloading Subter..." } else { "Downloading Subter Studio..." });
+    ui::status(if zip_name.contains("studio") { "Downloading Subter Studio..." } else { "Downloading Subter..." });
     ui::progress(0.0);
     download_file(http_client, &zip_url, &zip_path.to_path_buf()).await;
 
@@ -598,5 +690,12 @@ mod tests {
             assert_eq!(folder, format!("Studio{}", year));
         }
         assert!(studio_for_year("2014").is_none());
+    }
+
+    #[test]
+    fn every_menu_studio_has_a_build() {
+        for year in STUDIO_YEARS {
+            assert!(studio_for_year(year).is_some());
+        }
     }
 }
