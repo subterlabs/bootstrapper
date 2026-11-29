@@ -134,6 +134,77 @@ fn get_installation_directory() -> PathBuf {
     return PathBuf::from(data_local_dir().unwrap().to_str().unwrap()).join("Subter");
 }
 
+const WINDOWS_STUDIO_YEARS: [&str; 3] = ["2016", "2018", "2021"];
+
+pub async fn is_available( client: &Client, url: &str ) -> bool {
+    debug(&format!("{} {}", "HEAD".green(), url.bright_blue()));
+    match client.head(url).send().await {
+        Ok(response) => response.status().is_success(),
+        Err(_) => false,
+    }
+}
+
+fn app_settings_xml( base_url : &str ) -> String {
+    format!(
+"<?xml version=\"1.0\" encoding=\"UTF-8\"?>
+<Settings>
+	<ContentFolder>content</ContentFolder>
+	<BaseUrl>http://{}</BaseUrl>
+</Settings>", base_url
+    )
+}
+
+#[cfg(target_os = "windows")]
+fn create_studio_shortcuts( version_directory : &PathBuf, installed_years : &[&str] ) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+    let mut shortcut_folders : Vec<PathBuf> = Vec::new();
+    if let Some(desktop) = dirs::desktop_dir() {
+        shortcut_folders.push(desktop);
+    }
+    if let Some(roaming) = dirs::data_dir() {
+        shortcut_folders.push(roaming.join("Microsoft\\Windows\\Start Menu\\Programs\\Subter"));
+    }
+
+    for folder in &shortcut_folders {
+        if std::fs::create_dir_all(folder).is_err() {
+            continue;
+        }
+        for year in WINDOWS_STUDIO_YEARS {
+            let shortcut_path = folder.join(format!("Subter Studio {}.lnk", year));
+            if !installed_years.contains(&year) {
+                let _ = std::fs::remove_file(&shortcut_path);
+                continue;
+            }
+            let studio_directory = version_directory.join(format!("Studio{}", year));
+            let studio_exe = studio_directory.join("RobloxStudioBeta.exe");
+            if !studio_exe.exists() {
+                error(&format!("{} Studio has no RobloxStudioBeta.exe, not creating a shortcut", year));
+                continue;
+            }
+            let result = std::process::Command::new("powershell")
+                .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command",
+                    "$s = (New-Object -ComObject WScript.Shell).CreateShortcut($env:SUBTER_LNK); \
+                     $s.TargetPath = $env:SUBTER_EXE; \
+                     $s.WorkingDirectory = $env:SUBTER_DIR; \
+                     $s.IconLocation = $env:SUBTER_EXE + ',0'; \
+                     $s.Description = $env:SUBTER_DESC; \
+                     $s.Save()"])
+                .env("SUBTER_LNK", &shortcut_path)
+                .env("SUBTER_EXE", &studio_exe)
+                .env("SUBTER_DIR", &studio_directory)
+                .env("SUBTER_DESC", format!("Subter Studio {}", year))
+                .creation_flags(CREATE_NO_WINDOW)
+                .status();
+            match result {
+                Ok(status) if status.success() => info(&format!("Created shortcut {}", shortcut_path.to_str().unwrap().bright_blue())),
+                _ => error(&format!("Failed to create shortcut {}", shortcut_path.to_str().unwrap())),
+            }
+        }
+    }
+}
+
 fn print_startup_text( base_url : &str ) {
     let build_date = include_str!(concat!(env!("OUT_DIR"), "/build_date.txt"));
     let art = r"  ______   __    __  _______  ________  ________  _______
@@ -362,16 +433,32 @@ MimeType=x-scheme-handler/subter-player;", latest_bootstrapper_path.to_str().unw
 
         let VersionURLPrefix = format!("https://{}/{}-", setup_url, latest_client_version);
 
-        ui::segment(0, 5);
+        let mut studio_downloads : Vec<(&str, String)> = Vec::new();
+        for year in WINDOWS_STUDIO_YEARS {
+            let studio_url = format!("{}{}winstudio.zip", VersionURLPrefix, year);
+            if is_available(&http_client, &studio_url).await {
+                studio_downloads.push((year, studio_url));
+            } else {
+                info(&format!("{} Studio is not available for this version, skipping", year));
+            }
+        }
+        let download_count = 5 + studio_downloads.len();
+
+        ui::segment(0, download_count);
         let Client2018Zip : PathBuf = download_file_prefix(&http_client, format!("{}2018client.zip", VersionURLPrefix).as_str(), &temp_downloads_directory).await;
-        ui::segment(1, 5);
+        ui::segment(1, download_count);
         let Client2020Zip : PathBuf = download_file_prefix(&http_client, format!("{}2020client.zip", VersionURLPrefix).as_str(), &temp_downloads_directory).await;
-        ui::segment(2, 5);
+        ui::segment(2, download_count);
         let Client2014Zip : PathBuf = download_file_prefix(&http_client, format!("{}2014client.zip", VersionURLPrefix).as_str(), &temp_downloads_directory).await;
-        ui::segment(3, 5);
+        ui::segment(3, download_count);
         let Client2016Zip : PathBuf = download_file_prefix(&http_client, format!("{}2016client.zip", VersionURLPrefix).as_str(), &temp_downloads_directory).await;
-        ui::segment(4, 5);
+        ui::segment(4, download_count);
         let Client2021Zip : PathBuf = download_file_prefix(&http_client, format!("{}2021client.zip", VersionURLPrefix).as_str(), &temp_downloads_directory).await;
+        let mut StudioZips : Vec<(&str, PathBuf)> = Vec::new();
+        for (index, (year, studio_url)) in studio_downloads.iter().enumerate() {
+            ui::segment(5 + index, download_count);
+            StudioZips.push((*year, download_file_prefix(&http_client, studio_url, &temp_downloads_directory).await));
+        }
         info("Download finished, extracting files.");
         ui::status("Installing Subter...");
 
@@ -381,31 +468,45 @@ MimeType=x-scheme-handler/subter-player;", latest_bootstrapper_path.to_str().unw
             zip_extract::extract(zip_file_cursor, target_dir, false).unwrap();
         }
 
+        let extract_count = download_count as f64;
         ui::progress(0.0);
         let client_2018_directory = current_version_directory.join("Client2018");
         create_folder_if_not_exists(&client_2018_directory).await;
         extract_to_dir(&Client2018Zip, &client_2018_directory);
-        ui::progress(1 as f64 / 5.0);
+        ui::progress(1 as f64 / extract_count);
 
         let client_2020_directory = current_version_directory.join("Client2020");
         create_folder_if_not_exists(&client_2020_directory).await;
         extract_to_dir(&Client2020Zip, &client_2020_directory);
-        ui::progress(2 as f64 / 5.0);
+        ui::progress(2 as f64 / extract_count);
 
         let client_2014_directory = current_version_directory.join("Client2014");
         create_folder_if_not_exists(&client_2014_directory).await;
         extract_to_dir(&Client2014Zip, &client_2014_directory);
-        ui::progress(3 as f64 / 5.0);
+        ui::progress(3 as f64 / extract_count);
 
         let client_2016_directory = current_version_directory.join("Client2016");
         create_folder_if_not_exists(&client_2016_directory).await;
         extract_to_dir(&Client2016Zip, &client_2016_directory);
-        ui::progress(4 as f64 / 5.0);
+        ui::progress(4 as f64 / extract_count);
 
         let client_2021_directory = current_version_directory.join("Client2021");
         create_folder_if_not_exists(&client_2021_directory).await;
         extract_to_dir(&Client2021Zip, &client_2021_directory);
-        ui::progress(5 as f64 / 5.0);
+        ui::progress(5 as f64 / extract_count);
+
+        let mut installed_studio_years : Vec<&str> = Vec::new();
+        for (index, (year, studio_zip)) in StudioZips.iter().enumerate() {
+            let studio_directory = current_version_directory.join(format!("Studio{}", year));
+            create_folder_if_not_exists(&studio_directory).await;
+            extract_to_dir(studio_zip, &studio_directory);
+            let studio_app_settings = studio_directory.join("AppSettings.xml");
+            if !studio_app_settings.exists() {
+                std::fs::write(&studio_app_settings, app_settings_xml(base_url)).unwrap();
+            }
+            installed_studio_years.push(*year);
+            ui::progress((6 + index) as f64 / extract_count);
+        }
 
         info("Finished extracting files, cleaning up.");
         std::fs::remove_dir_all(&temp_downloads_directory).unwrap();
@@ -442,15 +543,11 @@ MimeType=x-scheme-handler/subter-player;", latest_bootstrapper_path.to_str().unw
             std::fs::write(desktop_file_path, desktop_file_content).unwrap();
         }
 
+        #[cfg(target_os = "windows")]
+        create_studio_shortcuts(&current_version_directory, &installed_studio_years);
+
         // Write the AppSettings.xml file
-        let app_settings_xml = format!(
-"<?xml version=\"1.0\" encoding=\"UTF-8\"?>
-<Settings>
-	<ContentFolder>content</ContentFolder>
-	<BaseUrl>http://{}</BaseUrl>
-</Settings>", base_url
-        );
-        std::fs::write(app_settings_path, app_settings_xml).unwrap();
+        std::fs::write(app_settings_path, app_settings_xml(base_url)).unwrap();
 
         // Check for any other version directories and deletes them
         for entry in std::fs::read_dir(&versions_directory).unwrap() {

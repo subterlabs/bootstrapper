@@ -293,6 +293,15 @@ fn client_for_year(year: &str) -> Option<MacClient> {
     }
 }
 
+fn studio_for_year(year: &str) -> Option<(&'static str, &'static str)> {
+    match year {
+        "2021" => Some(("2021macstudio.zip", "Studio2021")),
+        "2018" => Some(("2018macstudio.zip", "Studio2018")),
+        "2016" => Some(("2016macstudio.zip", "Studio2016")),
+        _ => None,
+    }
+}
+
 async fn run(url: String) {
     print_startup_text(BASE_URL);
 
@@ -336,7 +345,11 @@ async fn run(url: String) {
         MacClient::Wine { zip_name, folder, .. } => (*zip_name, *folder),
     };
     let client_directory = current_version_directory.join(folder);
-    install_client_if_needed(&http_client, &latest_client_version, zip_name, &client_directory, &downloads_directory).await;
+    install_client_if_needed(&http_client, &latest_client_version, zip_name, &client_directory, &downloads_directory, true).await;
+    if let Some((studio_zip_name, studio_folder)) = studio_for_year(&launch.client_year) {
+        let studio_directory = current_version_directory.join(studio_folder);
+        install_client_if_needed(&http_client, &latest_client_version, studio_zip_name, &studio_directory, &downloads_directory, false).await;
+    }
     remove_old_versions(&versions_directory, &current_version_directory);
 
     let log_directory = dirs::home_dir().unwrap().join("Library/Logs/Subter");
@@ -361,26 +374,35 @@ fn detach_from_terminal(command: &mut Command) -> &mut Command {
 }
 
 
-async fn install_client_if_needed(http_client: &Client, version: &str, zip_name: &str, client_directory: &Path, downloads_directory: &Path) {
+async fn install_client_if_needed(http_client: &Client, version: &str, zip_name: &str, client_directory: &Path, downloads_directory: &Path, required: bool) {
     let installed_marker = client_directory.join(".installed");
     if installed_marker.exists() {
         debug(&format!("{} is already installed", zip_name));
         return;
     }
-    if client_directory.exists() {
-        std::fs::remove_dir_all(client_directory).unwrap();
-    }
 
-    info("Downloading the client, this may take a while.");
-    ui::status("Downloading Subter...");
-    ui::progress(0.0);
     let zip_path = downloads_directory.join(zip_name);
     let zip_url = format!("https://{}/{}-{}", SETUP_URL, version, zip_name);
     match http_client.head(&zip_url).send().await {
         Ok(response) if response.status().is_success() => {}
+        Ok(response) if !required => {
+            info(&format!("{} is not available for this version ({}), skipping", zip_name, response.status()));
+            return;
+        }
+        Err(e) if !required => {
+            info(&format!("Could not check {} ({}), skipping", zip_name, e));
+            return;
+        }
         Ok(response) => ui::fail(&format!("The Mac client is not available on the setup server ({} returned {}).", zip_url, response.status())),
         Err(e) => ui::fail(&format!("Failed to reach the setup server: {}", e)),
     }
+
+    if client_directory.exists() {
+        std::fs::remove_dir_all(client_directory).unwrap();
+    }
+    info(&format!("Downloading {}, this may take a while.", zip_name));
+    ui::status(if required { "Downloading Subter..." } else { "Downloading Subter Studio..." });
+    ui::progress(0.0);
     download_file(http_client, &zip_url, &zip_path.to_path_buf()).await;
 
     info(&format!("Extracting {}", zip_name.bright_blue()));
@@ -390,6 +412,10 @@ async fn install_client_if_needed(http_client: &Client, version: &str, zip_name:
     let _ = std::fs::remove_file(&zip_path);
     if !status.success() {
         let _ = std::fs::remove_dir_all(client_directory);
+        if !required {
+            info(&format!("Failed to extract {}, skipping", zip_name));
+            return;
+        }
         ui::fail("Failed to extract the client, please try again.");
     }
     std::fs::write(installed_marker, version).unwrap();
@@ -561,5 +587,16 @@ mod tests {
         assert!(client_for_year("2014").is_none());
         assert!(client_for_year("2020").is_none());
         assert!(client_for_year("2021").is_some());
+    }
+
+    #[test]
+    fn studio_matches_client_years() {
+        for year in ["2016", "2018", "2021"] {
+            assert!(client_for_year(year).is_some());
+            let (zip_name, folder) = studio_for_year(year).unwrap();
+            assert_eq!(zip_name, format!("{}macstudio.zip", year));
+            assert_eq!(folder, format!("Studio{}", year));
+        }
+        assert!(studio_for_year("2014").is_none());
     }
 }
